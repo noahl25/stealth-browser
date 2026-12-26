@@ -1,0 +1,28 @@
+services:
+  stealth-browser:
+    build:
+      context: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      STEALTH_MCP_HOST: "0.0.0.0"
+      STEALTH_MCP_PORT: "8000"
+      STEALTH_BROWSER_PROFILE: /home/browser/stealth-browser
+    volumes:
+      - browser-profile:/home/browser/stealth-browser
+    shm_size: 1gb
+    security_opt:
+      - no-new-privileges=true
+      - seccomp=./docker/seccomp_profile.json
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_CHROOT
+    read_only: true
+    tmpfs:
+      - /tmp:exec,mode=1777,size=1g
+
+volumes:
+  browser-profile:
