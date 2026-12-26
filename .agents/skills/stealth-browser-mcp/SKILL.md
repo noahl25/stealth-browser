@@ -67,7 +67,7 @@ Human takeover requires a headed browser plus host installations of `x11vnc`, no
 - `switch_tab(session)` — back-compat: set the default session, so later calls that omit `session` act on it. In a swarm, prefer explicit `session=`.
 
 ### Cookies / session export
-- `dump_cookies(path, domain?)` — write the browser's current cookies (decrypted, from the live context) to `path` in **Netscape cookie-file format** (what yt-dlp / curl / `requests` want). Optional `domain` substring filter (e.g. `"instagram"`). Use after logging into a site so other tools can reuse the authenticated session — no manual DevTools export needed.
+- `dump_cookies(path, domain?)` — local browser stdio only: write the browser's current cookies (decrypted, from the live context) to `path` in **Netscape cookie-file format** (what yt-dlp / curl / `requests` want). Optional `domain` substring filter (e.g. `"instagram"`). Use after logging into a site so other tools can reuse the authenticated session — no manual DevTools export needed.
 
 ### Read page
 - `snapshot(session?)` — accessibility tree with refs. **Use first.**
@@ -81,7 +81,8 @@ Human takeover requires a headed browser plus host installations of `x11vnc`, no
 ### Interact (ref-based)
 - `click(ref, session?)` — click element (auto-registers any popup it opens as a new session).
 - `fill(ref, value, session?)` — clear + type into input.
-- `upload_file(ref, path, session?)` — set a file `<input>` to a local file (uploads — videos/photos).
+- `upload_file(ref, path, session?)` — select an agent-local file using the stdio bridge (or a directly local stdio browser). With Docker or remote HTTP, configure `remote_client.py` on the agent machine as documented in README; never pass an agent path directly to the server. Max 10 MB. Inspect the page to verify acceptance.
+- `download_file(ref, path, session?)` — click the download control once and save bytes into a new file in the agent workspace. Use the same local bridge; the parent directory must exist and existing files are never overwritten. Max 10 MB. Do not click the same control separately.
   `ref` can be a snapshot ref or a selector like `input[type=file]` (these inputs are often hidden).
   Use this instead of trying to drive a native file picker (automation can't).
 - `select(ref, value, session?)` — pick dropdown option.

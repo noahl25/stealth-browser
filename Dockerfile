@@ -35,7 +35,7 @@ RUN .venv/bin/python -m cloakbrowser install
 
 COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
 
-COPY README.md browser_utils.py human_takeover.py mcp_server.py ./
+COPY README.md browser_utils.py human_takeover.py mcp_server.py file_transfer.py ./
 
 RUN groupadd --gid 10001 browser \
     && useradd --uid 10001 --gid browser --create-home --shell /usr/sbin/nologin browser \
@@ -55,3 +55,4 @@ VOLUME ["/home/browser/stealth-browser"]
 EXPOSE 8000
 
 CMD ["/app/.venv/bin/python", "mcp_server.py", "--transport=streamable-http"]
+

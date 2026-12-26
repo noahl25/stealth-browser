@@ -16,14 +16,20 @@ Concurrency model — SESSIONS:
 from __future__ import annotations
 
 import argparse
+import base64
 import asyncio
 import contextlib
 import json
+import inspect
 import os
 from typing import Any, Literal
+from pathlib import Path
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP, Image
+from mcp.types import CallToolResult, TextContent
+from playwright.async_api import Error as PlaywrightError
+from file_transfer import MAX_FILE_BYTES, decode_file, read_file, validate_filename, write_file
 
 from browser_utils import RefStore, take_snapshot, wrap_page_content
 from human_takeover import HumanTakeoverManager
@@ -31,6 +37,7 @@ from human_takeover import HumanTakeoverManager
 load_dotenv()
 
 _MAX_BROWSER_EVENTS = 1_000
+_LOCAL_STDIO = False
 
 
 class BrowserState:
@@ -336,8 +343,18 @@ async def _server_lifespan(_server):
             await _state.close()
 
 
+def file_transport_options():
+    # MCP 1.27 (the locked version) has no configurable body cap; newer
+    # versions default to 4 MiB, below a 10 MB base64 file.
+    options = {"json_response": True}
+    if "max_request_body_size" in inspect.signature(FastMCP).parameters:
+        options["max_request_body_size"] = 15_000_000
+    return options
+
+
 mcp = FastMCP(
     "stealth-browser",
+    **file_transport_options(),
     host=os.environ.get("STEALTH_MCP_HOST", "127.0.0.1"),
     port=int(os.environ.get("STEALTH_MCP_PORT", "8000")),
 )
@@ -460,9 +477,11 @@ async def switch_tab(session: str) -> str:
 @mcp.tool()
 async def dump_cookies(path: str, domain: str = "") -> str:
     """Export the browser's current cookies (decrypted, from the live context) to a file in
-    Netscape cookie-file format — the format yt-dlp / curl / requests want. Use this after
+    Netscape cookie-file format (local stdio only) — the format yt-dlp / curl / requests want. Use this after
     logging into a site so other tools can reuse the session. `domain` optionally filters to
     cookies whose domain contains that substring (e.g. "instagram"). Returns a summary."""
+    if not _LOCAL_STDIO:
+        raise ValueError("Cookie export writes sensitive credentials and is available only in local stdio mode.")
     if not _state.context:
         return "Browser not open. open_browser, log in, then dump_cookies."
     cookies = await _state.context.cookies()
@@ -642,20 +661,88 @@ async def fill(ref: str, value: str, session: str | None = None) -> str:
 
 
 @mcp.tool()
-async def upload_file(ref: str, path: str, session: str | None = None) -> str:
-    """Set a file <input> to a local file (for uploads — videos, photos). `ref` is a snapshot ref
-    (@e3) or a CSS selector for an <input type=file>; such inputs are often hidden, so if it isn't
-    in the snapshot, pass a selector like 'input[type=file]'. `path` = absolute local file path.
-    Use whenever a page needs a file chosen (e.g. uploading a Reel) instead of clicking a native
-    file picker (which automation can't drive)."""
+async def upload_file(ref: str, path: str | None = None, session: str | None = None,
+                      filename: str | None = None, content_type: str | None = None,
+                      data_base64: str | None = None) -> str:
+    """Select a file input by ref or selector. In local stdio mode supply path.
+    Across HTTP use the agent-side remote client (path is resolved there), or
+    supply filename, content_type and data_base64 directly from a trusted client.
+    The HTTP server never reads agent-supplied filesystem paths. Max 10 MB.
+    """
     _takeover.assert_agent_control()
+    if path is not None:
+        if not _LOCAL_STDIO:
+            raise ValueError("Use remote_client.py to upload a file from the agent's filesystem.")
+        if any(value is not None for value in (filename, content_type, data_base64)):
+            raise ValueError("Supply either path or file bytes, not both")
+        payload = read_file(Path(path).expanduser())
+        filename, content_type, data_base64 = (payload[key] for key in ("filename", "content_type", "data_base64"))
+    if filename is None or content_type is None or data_base64 is None:
+        raise ValueError("Supply filename, content_type and data_base64")
+    validate_filename(filename)
+    if not content_type or len(content_type) > 255 or any(ord(c) < 32 for c in content_type):
+        raise ValueError("Invalid content type")
+    data = decode_file(data_base64)
     page, refs, _ = _state.resolve(session)
-    p = os.path.expanduser(path)
-    if not os.path.isfile(p):
-        return f"No such file: {p}"
-    selector = refs.resolve(ref)
-    await page.locator(selector).first.set_input_files(p, timeout=15000)
-    return f"Set file input {ref} -> {p}"
+    await page.locator(refs.resolve(ref)).first.set_input_files(
+        {"name": filename, "mimeType": content_type, "buffer": data}, timeout=15000)
+    return f"Selected {json.dumps(filename)} ({len(data)} bytes) for {ref}. Inspect the page to verify acceptance."
+
+
+@mcp.tool(structured_output=False)
+async def download_file(ref: str, session: str | None = None, path: str | None = None) -> CallToolResult:
+    """Click one download control and capture its file (up to 10 MB).
+    In local stdio, pass the destination path. HTTP clients receive bytes in
+    result metadata; remote_client.py writes them to the agent's destination.
+    Do not click the same control separately.
+    """
+    _takeover.assert_agent_control()
+    if path is not None and not _LOCAL_STDIO:
+        raise ValueError("Use remote_client.py to save the file on the agent's filesystem.")
+    if path is None and _LOCAL_STDIO:
+        raise ValueError("Provide a local destination path.")
+    destination = Path(path).expanduser() if path is not None else None
+    if destination is not None and (destination.exists() or not destination.parent.is_dir()):
+        raise ValueError("Choose a new destination in an existing directory")
+    page, refs, _ = _state.resolve(session)
+    started = asyncio.get_running_loop().create_future()
+
+    def capture(download):
+        if not started.done():
+            started.set_result(download)
+
+    page.on("download", capture)
+    finished = False
+    try:
+        async with asyncio.timeout(60):
+            await page.locator(refs.resolve(ref)).first.click(timeout=15000)
+            download = await asyncio.wait_for(asyncio.shield(started), timeout=15)
+            artifact = await download.path()
+            finished = True
+            with artifact.open("rb") as source:
+                data = source.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError("File exceeds the 10 MB limit")
+        filename = validate_filename(download.suggested_filename)
+        if destination is not None:
+            write_file(destination, data)
+            return CallToolResult(content=[TextContent(type="text", text=f"Saved {destination} ({len(data)} bytes).")])
+        return CallToolResult(content=[TextContent(type="text", text=f"Captured {filename} ({len(data)} bytes).")],
+                              _meta={"download": {"filename": filename, "data_base64": base64.b64encode(data).decode("ascii")}})
+    except (OSError, PlaywrightError, TimeoutError, ValueError) as error:
+        message = str(error) if isinstance(error, ValueError) else "Download failed or did not start; inspect the page before retrying."
+        return CallToolResult(content=[TextContent(type="text", text=message)], isError=True)
+    finally:
+        page.remove_listener("download", capture)
+        if not started.done():
+            started.cancel()
+        else:
+            with contextlib.suppress(OSError, PlaywrightError, TimeoutError):
+                async with asyncio.timeout(3):
+                    download = started.result()
+                    if not finished:
+                        await download.cancel()
+                    await download.delete()
 
 
 @mcp.tool()
@@ -797,6 +884,8 @@ async def wait(time_ms: int = 2000) -> str:
 # ---------------------------------------------------------------------------
 
 async def _run_server(transport: str) -> None:
+    global _LOCAL_STDIO
+    _LOCAL_STDIO = transport == "stdio"
     # FastMCP's own lifespan runs per client. The browser belongs to the process.
     async with _server_lifespan(mcp):
         run = {
